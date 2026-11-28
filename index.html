@@ -67,7 +67,8 @@ input[type=range]{width:100%;accent-color:var(--acc)}
       </div>
       <div id="textBox">
         <label for="txText">Message</label>
-        <textarea id="txText">Hello from my phone! This message is longer than a single ggwave packet, so it is split into numbered pieces and rebuilt on the laptop.</textarea>
+        <textarea id="txText" maxlength="100000">Hello from my phone! This message is longer than a single ggwave packet, so it is split into numbered pieces and rebuilt on the laptop.</textarea>
+        <p class="note" id="charCount"></p>
       </div>
       <div id="fileBox" hidden>
         <label for="txFile">File (keep it small: a few KB)</label>
@@ -309,17 +310,39 @@ if (typeof module !== 'undefined') module.exports = NGW;
     return f.arrayBuffer().then(function (b) { return { bytes: new Uint8Array(b), name: f.name }; });
   }
 
-  function fmtTime(s) { s = Math.round(s); return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s'; }
+  function fmtTime(s) { s = Math.round(s); if (s < 60) return s + ' s'; if (s < 3600) return Math.floor(s / 60) + ' min ' + (s % 60) + ' s'; return Math.floor(s / 3600) + ' h ' + Math.round((s % 3600) / 60) + ' min'; }
+
+  var MAX_CHARS = 100000, estTimer = null, estSeq = 0;
+  function fmtNum(n) { try { return n.toLocaleString('en-IN'); } catch (e) { return '' + n; } }
 
   function estimate() {
-    currentBytes().then(function (c) {
-      if (!c || !c.bytes.length) { $('estimate').textContent = ''; return; }
-      var n = Math.ceil(c.bytes.length / NGW.CHUNK) + 1, per = SECONDS_PER_FULL_PACKET[$('proto').value] + GAP;
-      $('estimate').textContent = c.bytes.length + ' bytes → about ' + n + ' packets, roughly ' + fmtTime(n * per * +$('rounds').value) +
-        ' before compression (compression usually shortens text).';
-    });
+    var len = $('txText').value.length;
+    $('charCount').textContent = fmtNum(len) + ' / ' + fmtNum(MAX_CHARS) + ' characters';
+    clearTimeout(estTimer);
+    estTimer = setTimeout(function () {
+      var my = ++estSeq;
+      currentBytes().then(function (c) {
+        if (!c || !c.bytes.length) { $('estimate').textContent = ''; return; }
+        return NGW.packetize(c.bytes, isFile, c.name, 0).then(function (j) {
+          if (my !== estSeq) return;
+          var n = j.packets.length, per = SECONDS_PER_FULL_PACKET[$('proto').value] + GAP;
+          $('estimate').textContent = fmtNum(j.origLen) + ' bytes' + (j.compressed ? ' (compressed to ' + fmtNum(j.dataLen) + ')' : '') +
+            ' → ' + fmtNum(n) + ' packets, about ' + fmtTime(n * per * +$('rounds').value) + ' of sound.';
+        });
+      });
+    }, 300);
   }
   ['txText', 'txFile', 'proto', 'rounds'].forEach(function (id) { $(id).addEventListener('input', estimate); $(id).addEventListener('change', estimate); });
+
+  // keep the screen awake during long transfers (sound stops on many phones when the screen locks)
+  var wake = null;
+  function keepAwake(on) {
+    try {
+      if (on && !wake && navigator.wakeLock) navigator.wakeLock.request('screen').then(function (w) { wake = w; w.addEventListener('release', function () { wake = null; }); }).catch(function () {});
+      if (!on && wake) { wake.release(); wake = null; }
+    } catch (e) {}
+  }
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible' && (playing || rec)) keepAwake(true); });
 
   var job = null, playing = null;
 
@@ -331,14 +354,16 @@ if (typeof module !== 'undefined') module.exports = NGW;
     $('txProgress').hidden = false; board($('txBoard'), job.packets.length);
     list.forEach(function (seq) { if (seq >= 0) mark($('txBoard'), seq, ''); });
     $('sendBtn').disabled = true; $('resendBtn').disabled = true; $('stopBtn').disabled = false;
-    stopListening();
+    stopListening(); keepAwake(true);
+    var started = Date.now();
 
     function update() {
-      $('txCount').textContent = ended + ' / ' + list.length;
+      var left = ended ? (Date.now() - started) / ended * (list.length - ended) / 1000 : 0;
+      $('txCount').textContent = fmtNum(ended) + ' / ' + fmtNum(list.length) + (ended && ended < list.length ? ' · ~' + fmtTime(left) + ' left' : '');
       $('txBar').style.width = (100 * ended / list.length) + '%';
     }
     function finish(msg) {
-      playing = null; $('txStatus').textContent = msg;
+      playing = null; keepAwake(false); $('txStatus').textContent = msg;
       $('sendBtn').disabled = false; $('resendBtn').disabled = false; $('stopBtn').disabled = true; update();
     }
     function pump() {
@@ -399,7 +424,32 @@ if (typeof module !== 'undefined') module.exports = NGW;
   };
 
   // ---------- receive ----------
-  var rec = null, micStream = null, micSrc = null, session = null, plain = [];
+  var rec = null, micStream = null, micSrc = null, session = null, plain = [], sessions = {};
+  var STORE = 'ngwave-rx';
+
+  // save the transfer in progress, so a reload or a closed tab does not lose it
+  function b64(u) { var s = ''; for (var i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); return btoa(s); }
+  function unb64(t) { var s = atob(t), u = new Uint8Array(s.length); for (var i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
+  var saveTimer = null;
+  function saveSession() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () {
+      try {
+        if (!session || session.done()) { localStorage.removeItem(STORE); return; }
+        localStorage.setItem(STORE, JSON.stringify({ sid: session.sid, total: session.total, parts: session.parts.map(function (x) { return x ? b64(x) : null; }) }));
+      } catch (e) {}
+    }, 500);
+  }
+  function restoreSession() {
+    try {
+      var d = JSON.parse(localStorage.getItem(STORE) || 'null');
+      if (!d) return;
+      var s = new NGW.Session(d.sid, d.total);
+      d.parts.forEach(function (x, i) { if (x) s.add({ seq: i, payload: unb64(x) }); });
+      sessions[s.sid + ':' + s.total] = s; showSession(s);
+      $('rxStatus').textContent = 'Resumed an unfinished transfer';
+    } catch (e) {}
+  }
 
   function convert(src) { var b = new ArrayBuffer(src.byteLength); new src.constructor(b).set(src); return new Int8Array(b); }
 
@@ -407,6 +457,7 @@ if (typeof module !== 'undefined') module.exports = NGW;
     if (rec) { rec.disconnect(); micSrc.disconnect(); rec = null; }
     if (micStream) { micStream.getTracks().forEach(function (t) { t.stop(); }); micStream = null; }
     $('listenBtn').disabled = false; $('unlistenBtn').disabled = true;
+    if (!playing) keepAwake(false);
   }
 
   $('listenBtn').onclick = function () {
@@ -419,20 +470,21 @@ if (typeof module !== 'undefined') module.exports = NGW;
         if (r && r.length > 0) onPacket(new Uint8Array(r));
       };
       micSrc.connect(rec); rec.connect(ctx.destination);
-      $('listenBtn').disabled = true; $('unlistenBtn').disabled = false;
+      $('listenBtn').disabled = true; $('unlistenBtn').disabled = false; keepAwake(true);
       $('rxHint').textContent = 'Listening… start sending on the phone.';
     }).catch(function (e) { $('rxHint').textContent = 'Microphone not available: ' + e.message; });
   };
   $('unlistenBtn').onclick = function () { stopListening(); $('rxHint').textContent = 'Stopped listening.'; };
 
   $('resetBtn').onclick = function () {
-    session = null; plain = [];
+    session = null; plain = []; sessions = {};
+    try { localStorage.removeItem(STORE); } catch (e) {}
     $('rxProgress').hidden = true; $('rxResult').hidden = true; $('rxPlainCard').hidden = true;
   };
 
   function showMissing() {
     var m = session.missing();
-    $('rxCount').textContent = session.count + ' / ' + session.total;
+    $('rxCount').textContent = fmtNum(session.count) + ' / ' + fmtNum(session.total);
     $('rxBar').style.width = (100 * session.count / session.total) + '%';
     $('rxMissing').textContent = m.length ? 'Missing: ' + NGW.ranges(m) : '';
     $('copyMissing').hidden = !m.length;
@@ -444,16 +496,27 @@ if (typeof module !== 'undefined') module.exports = NGW;
       plain.unshift(new TextDecoder().decode(p)); $('rxPlainCard').hidden = false; $('rxPlain').textContent = plain.slice(0, 20).join('\n');
       return;
     }
-    if (!session || session.sid !== h.sid || session.total !== h.total) {
-      if (session && session.done() && session.sid === h.sid) return;
-      session = new NGW.Session(h.sid, h.total);
-      $('rxProgress').hidden = false; $('rxResult').hidden = true; board($('rxBoard'), h.total);
-    }
-    if (!session.add(h)) return;
-    mark($('rxBoard'), h.seq, 'got');
+    // every transfer keeps its own progress, so a stray packet never wipes a long transfer
+    var key = h.sid + ':' + h.total, s = sessions[key];
+    if (!s) s = sessions[key] = new NGW.Session(h.sid, h.total);
+    if (s.done()) return;
+    var isNew = s.add(h);
+    if (s !== session) {
+      // switch the screen to another transfer only once it has two packets, or the current one is finished
+      if (session && !session.done() && s.count < 2) return;
+      showSession(s);
+    } else if (!isNew) return;
+    else mark($('rxBoard'), h.seq, 'got');
     $('rxStatus').textContent = 'Got packet ' + h.seq;
+    showMissing(); saveSession();
+    if (s.done()) finishRx();
+  }
+
+  function showSession(s) {
+    session = s;
+    $('rxProgress').hidden = false; $('rxResult').hidden = true; board($('rxBoard'), s.total);
+    s.parts.forEach(function (x, i) { if (x) mark($('rxBoard'), i, 'got'); });
     showMissing();
-    if (session.done()) finishRx();
   }
 
   function finishRx() {
@@ -462,7 +525,7 @@ if (typeof module !== 'undefined') module.exports = NGW;
       $('rxStatus').textContent = 'Complete';
       $('rxResult').hidden = false;
       $('rxCheck').innerHTML = res.ok ? '<span class="ok">Checksum OK</span>' : '<span class="bad">Checksum failed: resend all</span>';
-      $('rxSize').textContent = res.bytes.length + ' bytes';
+      $('rxSize').textContent = fmtNum(res.bytes.length) + ' bytes'; saveSession();
       var a = $('saveFile');
       if (res.isFile) {
         $('rxText').textContent = 'File: ' + (res.name || 'received.bin');
@@ -484,7 +547,7 @@ if (typeof module !== 'undefined') module.exports = NGW;
   $('copyText').onclick = function () { copy($('rxText').textContent, this); };
   $('copyMissing').onclick = function () { copy(NGW.ranges(session.missing()), this); };
 
-  ready.then(estimate);
+  ready.then(estimate); restoreSession();
 }
 </script>
 </body>
