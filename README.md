@@ -4,10 +4,6 @@ NGwave (Naveen Ganji wave) sends messages of up to 1,00,000 characters, and smal
 
 **Open it:** https://naveen350ganji-cloud.github.io/ngwave/
 
-## Sound handshake test (new)
-
-https://naveen350ganji-cloud.github.io/ngwave/handshake.html connects two devices with a short chirp, then sends files directly over the same Wi-Fi or hotspot (WebRTC, no internet, no servers). A device on a different network shows an error and does not answer.
-
 ## Use
 
 1. **Laptop:** open the link in Chrome or Edge, choose **Receive**, press **Start listening**, allow the microphone.
